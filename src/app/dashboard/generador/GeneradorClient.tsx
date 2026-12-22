@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { truncate } from "@/lib/seo/site";
 import { guardarArticuloGenerado, type EnfoqueRedaccion } from "./actions";
 
@@ -17,9 +17,12 @@ interface RespuestaGenerador {
   tema_limpio: string;
   keywords_en: string;
   total_fuentes: number;
-  fuentes: { origen: string; titulo: string; url: string }[];
+  fuentes: { origen: string; titulo: string; url: string; resumen: string }[];
   filas: FilaArticulo[];
 }
+
+// Veces seguidas que se espera por el mismo paso antes de rendirse.
+const MAX_ESPERAS = 6;
 
 export function GeneradorClient() {
   const [prompt, setPrompt] = useState("");
@@ -27,11 +30,49 @@ export function GeneradorClient() {
   const [pedido, setPedido] = useState("");
   const [enfoque, setEnfoque] = useState<EnfoqueRedaccion>("divulgacion");
   const [cargando, setCargando] = useState(false);
+  const [avance, setAvance] = useState("");
   const [guardando, setGuardando] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [guardado, setGuardado] = useState(false);
   const [mensajeGuardado, setMensajeGuardado] = useState<string | null>(null);
   const [resultado, setResultado] = useState<RespuestaGenerador | null>(null);
+
+  // Al salir de la página se deja de pedir (y de gastar cupo).
+  const activo = useRef(true);
+  useEffect(() => {
+    activo.current = true;
+    return () => {
+      activo.current = false;
+    };
+  }, []);
+
+  async function pausar(segundos: number, etapa: string) {
+    for (let quedan = segundos; quedan > 0 && activo.current; quedan--) {
+      setAvance(
+        `${etapa} Esperando cupo de la IA: continúa en ${quedan} s. No cierres esta página.`,
+      );
+      await new Promise((listo) => setTimeout(listo, 1000));
+    }
+  }
+
+  // Repite el paso cuando el servidor pide esperar (límite por minuto de Groq).
+  async function pedirPaso(cuerpo: object, etapa: string) {
+    for (let esperas = 0; activo.current; esperas++) {
+      setAvance(etapa);
+      const res = await fetch("/api/generar-articulo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(cuerpo),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data) return data;
+      if (!data?.esperar || esperas >= MAX_ESPERAS) {
+        throw new Error(data?.error || "Error al generar el artículo");
+      }
+      await pausar(data.esperar, etapa);
+    }
+    return null;
+  }
 
   async function manejarEnvio(e: React.FormEvent) {
     e.preventDefault();
@@ -44,23 +85,44 @@ export function GeneradorClient() {
     setResultado(null);
 
     try {
-      const res = await fetch("/api/generar-articulo", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt, enfoque }),
-      });
+      const base = await pedirPaso(
+        { paso: "fuentes", prompt },
+        "Buscando fuentes académicas…",
+      );
+      if (!base) return;
 
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Error al generar el artículo");
+      const filas: FilaArticulo[] = [];
+      for (let parte = 0; parte < base.partes; parte++) {
+        const etapa = `Redactando parte ${parte + 1} de ${base.partes}…`;
+        const datos = await pedirPaso(
+          {
+            paso: "redactar",
+            parte,
+            tema_limpio: base.tema_limpio,
+            fuentes: base.fuentes,
+          },
+          etapa,
+        );
+        if (!datos) return;
+        filas.push(...datos.filas);
+        if (parte + 1 < base.partes) {
+          await pausar(
+            datos.esperar,
+            `Parte ${parte + 1} de ${base.partes} lista.`,
+          );
+        }
       }
 
-      setResultado(data);
+      setResultado({
+        ...base,
+        filas: filas.map((fila, i) => ({ ...fila, parrafo_id: i + 1 })),
+      });
       setPedido(prompt);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Error inesperado");
     } finally {
       setCargando(false);
+      setAvance("");
     }
   }
 
@@ -165,6 +227,14 @@ export function GeneradorClient() {
           {cargando ? "Investigando y redactando..." : "Generar artículo"}
         </button>
       </form>
+
+      <div role="status">
+        {avance && (
+          <p className="rounded-lg border border-blue-200 bg-blue-50 p-4 text-blue-900">
+            {avance}
+          </p>
+        )}
+      </div>
 
       {error && (
         <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-red-700">

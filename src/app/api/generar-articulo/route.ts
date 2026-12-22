@@ -1,4 +1,14 @@
 import { NextResponse } from "next/server";
+import {
+  armarContexto,
+  caracteresParaFuentes,
+  ErrorDemasiadoGrande,
+  ErrorGroq,
+  ErrorJson,
+  fuentesDeParte,
+  pedirJsonGroq,
+  TOKENS_SALIDA,
+} from "@/lib/ai/groq";
 import { tienePermiso } from "@/lib/auth/roles";
 import { usuarioActual } from "@/lib/auth/session";
 
@@ -16,40 +26,6 @@ interface ParrafoArticulo {
   fuente_url: string;
 }
 
-// Groq a veces no logra producir un JSON válido (json_validate_failed). Es
-// intermitente: se reintenta antes de dar la petición por fallida.
-class ErrorJson extends Error {}
-
-async function pedirJsonGroq(cuerpo: object, apiKey: string, intentos = 3) {
-  let motivo = "";
-  for (let intento = 1; intento <= intentos; intento++) {
-    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(cuerpo),
-    });
-
-    const data = await res.json();
-    // Otros errores (clave inválida, límite de uso) no se arreglan reintentando.
-    if (data.error && data.error.code !== "json_validate_failed") {
-      throw new Error(data.error.message);
-    }
-    if (!data.error) {
-      try {
-        return JSON.parse(data.choices[0].message.content);
-      } catch {
-        motivo = "la respuesta llegó incompleta";
-        continue;
-      }
-    }
-    motivo = data.error.message;
-  }
-  throw new ErrorJson(motivo);
-}
-
 async function interpretarPromptUsuario(inputUsuario: string, apiKey: string) {
   const promptSistema = `
     Eres un bibliotecario científico experto. Analiza la petición informal de un usuario y extrae:
@@ -62,7 +38,7 @@ async function interpretarPromptUsuario(inputUsuario: string, apiKey: string) {
 
   let resultado: Record<string, string> = {};
   try {
-    resultado = await pedirJsonGroq(
+    const respuesta = await pedirJsonGroq(
       {
         model: "openai/gpt-oss-20b",
         messages: [
@@ -75,11 +51,10 @@ async function interpretarPromptUsuario(inputUsuario: string, apiKey: string) {
       },
       apiKey,
     );
+    resultado = respuesta.json;
   } catch (error) {
     // Este paso solo mejora la búsqueda: si falla el JSON, se usa lo escrito.
-    if (!(error instanceof ErrorJson)) {
-      throw new Error(`Error interpretando prompt: ${(error as Error).message}`);
-    }
+    if (!(error instanceof ErrorJson)) throw error;
   }
 
   return {
@@ -227,26 +202,24 @@ async function recopilarFuentesVariadas(queryEn: string) {
   const todas = [...f1, ...f2, ...f3, ...f4];
   const vistas = new Set<string>();
   const fuentesUnicas: FuenteCientifica[] = [];
-  let contextoTexto = "";
 
-  todas.forEach((f, idx) => {
+  todas.forEach((f) => {
     const clave = f.titulo.toLowerCase().trim().slice(0, 45);
     if (!vistas.has(clave)) {
       vistas.add(clave);
       fuentesUnicas.push(f);
-      contextoTexto += `\n--- [Fuente ${idx + 1} | ${f.origen}] ---\nTítulo: ${f.titulo}\nURL: ${f.url}\nResumen: ${f.resumen}\n`;
     }
   });
 
-  return { contextoTexto, fuentesUnicas };
+  return fuentesUnicas;
 }
 
 async function llamarBloqueGroq(
   temaLimpio: string,
-  contexto: string,
+  fuentes: FuenteCientifica[],
   estructuraJson: string,
-  apiKey: string
-): Promise<Record<string, ParrafoArticulo[]>> {
+  apiKey: string,
+): Promise<{ json: Record<string, ParrafoArticulo[]>; esperar: number }> {
   const promptSistema = `
     Eres un investigador senior redactando un artículo científico de revisión para una revista indexada (Q1/Q2).
     Reglas estrictas de redacción y rigor académico:
@@ -257,134 +230,176 @@ async function llamarBloqueGroq(
     ${estructuraJson}
   `;
 
-  try {
-    return await pedirJsonGroq(
+  const pedir = (maximo: number) =>
+    pedirJsonGroq(
       {
         model: "openai/gpt-oss-120b",
         messages: [
           { role: "system", content: promptSistema },
-          { role: "user", content: `Tema del artículo: ${temaLimpio}\n\nBase bibliográfica recopilada:\n${contexto}` },
+          {
+            role: "user",
+            content: `Tema del artículo: ${temaLimpio}\n\nBase bibliográfica recopilada:\n${armarContexto(fuentes, maximo)}`,
+          },
         ],
         response_format: { type: "json_object" },
         reasoning_effort: "low",
         temperature: 0.1,
-        max_completion_tokens: 4500,
+        max_completion_tokens: TOKENS_SALIDA,
       },
       apiKey,
-      2,
     );
+
+  const maximo = caracteresParaFuentes(
+    promptSistema.length + temaLimpio.length,
+  );
+  try {
+    return await pedir(maximo);
   } catch (error) {
-    throw new Error(`Error Groq: ${(error as Error).message}`);
+    // El tamaño es una estimación: si aun así no cabe, se recorta a la mitad.
+    if (error instanceof ErrorDemasiadoGrande) return pedir(maximo / 2);
+    throw error;
   }
 }
 
+const ESQUEMAS = [
+  `{
+  "TITULO": [{"texto": "Título académico completo y formal", "fuente_url": "URL principal"}],
+  "RESUMEN": [
+    {"texto": "Párrafo 1 (Contexto general, relevancia científica y objetivo de la revisión, ~130 palabras)", "fuente_url": "URL"},
+    {"texto": "Párrafo 2 (Enfoque metodológico de la revisión, síntesis de hallazgos y aportes, ~130 palabras)", "fuente_url": "URL"}
+  ],
+  "INTRODUCCION": [
+    {"texto": "Párrafo 1 (Antecedentes históricos y evolución conceptual del campo, ~140 palabras)", "fuente_url": "URL"},
+    {"texto": "Párrafo 2 (Estado actual, convergencia tecnológica y relevancia multidisciplinaria, ~140 palabras)", "fuente_url": "URL"},
+    {"texto": "Párrafo 3 (Brechas identificadas en la literatura y estructura del artículo, ~140 palabras)", "fuente_url": "URL"}
+  ],
+  "ESTADO_DEL_ARTE": [
+    {"texto": "Párrafo 1 (Primera corriente o enfoque predominante en la literatura revisada, ~140 palabras)", "fuente_url": "URL"},
+    {"texto": "Párrafo 2 (Segunda corriente o avances metodológicos complementarios, ~140 palabras)", "fuente_url": "URL"},
+    {"texto": "Párrafo 3 (Comparativa crítica y síntesis entre los distintos autores y estudios, ~140 palabras)", "fuente_url": "URL"}
+  ]
+}`,
+  `{
+  "MARCO_TEORICO_Y_TECNOLOGIAS": [
+    {"texto": "Párrafo 1 (Fundamentos teóricos, modelos o arquitecturas centrales, ~140 palabras)", "fuente_url": "URL"},
+    {"texto": "Párrafo 2 (Infraestructura tecnológica, instrumentos, sensores o conjuntos de datos, ~140 palabras)", "fuente_url": "URL"},
+    {"texto": "Párrafo 3 (Procesamiento, integración sistémica y validación técnica, ~140 palabras)", "fuente_url": "URL"}
+  ],
+  "ANALISIS_Y_APLICACIONES": [
+    {"texto": "Párrafo 1 (Implementaciones prácticas y casos de uso documentados en las fuentes, ~140 palabras)", "fuente_url": "URL"},
+    {"texto": "Párrafo 2 (Impacto operativo, social o industrial reportado en la literatura, ~140 palabras)", "fuente_url": "URL"},
+    {"texto": "Párrafo 3 (Evaluación crítica del desempeño y factores condicionantes en entornos reales, ~140 palabras)", "fuente_url": "URL"}
+  ],
+  "LIMITACIONES_Y_DESAFIOS": [
+    {"texto": "Párrafo 1 (Barreras técnicas, metodológicas o de escalabilidad identificadas, ~130 palabras)", "fuente_url": "URL"},
+    {"texto": "Párrafo 2 (Desafíos éticos, regulatorios, económicos o de adopción humana, ~130 palabras)", "fuente_url": "URL"}
+  ],
+  "CONCLUSIONES": [
+    {"texto": "Párrafo 1 (Síntesis integral de los hallazgos y respuesta al objetivo del estudio, ~130 palabras)", "fuente_url": "URL"},
+    {"texto": "Párrafo 2 (Recomendaciones y líneas futuras de investigación científica, ~130 palabras)", "fuente_url": "URL"}
+  ]
+}`,
+];
+
+// Las fuentes vuelven desde el navegador entre un paso y otro.
+function leerFuentes(valor: unknown): FuenteCientifica[] {
+  if (!Array.isArray(valor)) return [];
+  return valor
+    .slice(0, 20)
+    .map((f) => ({
+      origen: String(f?.origen ?? "").slice(0, 200),
+      titulo: String(f?.titulo ?? "").slice(0, 300),
+      url: String(f?.url ?? "").slice(0, 500),
+      resumen: String(f?.resumen ?? "").slice(0, 1800),
+    }))
+    .filter((f) => /^https?:\/\//.test(f.url) && f.resumen);
+}
+
+const error = (mensaje: string, status: number, esperar?: number) =>
+  NextResponse.json({ error: mensaje, esperar }, { status });
+
+// El artículo se genera en peticiones separadas (buscar fuentes y redactar cada
+// parte). Si Groq pide esperar, se responde con `esperar` y es el navegador
+// quien hace la pausa: ninguna petición queda abierta esperando cupo.
 export async function POST(request: Request) {
   try {
     // El proxy no cubre /api: la sesión y el permiso se exigen aquí.
     const usuario = await usuarioActual();
-    if (!usuario) {
-      return NextResponse.json({ error: "Debes iniciar sesión." }, { status: 401 });
-    }
+    if (!usuario) return error("Debes iniciar sesión.", 401);
     if (!tienePermiso(usuario.rol, "gestionar_contenido")) {
-      return NextResponse.json({ error: "No tienes permiso para generar artículos." }, { status: 403 });
+      return error("No tienes permiso para generar artículos.", 403);
     }
 
     const apiKey = process.env.GROQ_API_KEY;
     if (!apiKey) {
-      return NextResponse.json(
-        { error: "Falta configurar la variable de entorno GROQ_API_KEY en el servidor." },
-        { status: 500 }
+      return error(
+        "Falta configurar la variable de entorno GROQ_API_KEY en el servidor.",
+        500,
       );
     }
 
-    const { prompt } = await request.json();
-    if (!prompt || typeof prompt !== "string" || !prompt.trim()) {
-      return NextResponse.json({ error: "Debes ingresar un tema de investigación." }, { status: 400 });
-    }
+    const cuerpo = await request.json().catch(() => null);
 
-    const { tema_limpio, keywords_en } = await interpretarPromptUsuario(prompt.trim(), apiKey);
-    const { contextoTexto, fuentesUnicas } = await recopilarFuentesVariadas(keywords_en);
+    if (cuerpo?.paso === "redactar") {
+      const tema = String(cuerpo.tema_limpio ?? "").trim().slice(0, 500);
+      const fuentes = leerFuentes(cuerpo.fuentes);
+      const parte = Number(cuerpo.parte);
+      const esquema = ESQUEMAS[parte];
+      if (!tema || !fuentes.length || !esquema) {
+        return error("Solicitud no válida.", 400);
+      }
 
-    if (fuentesUnicas.length === 0) {
-      return NextResponse.json(
-        { error: "No se encontraron fuentes académicas suficientes para este tema. Intenta reformular la consulta." },
-        { status: 404 }
+      const { json, esperar } = await llamarBloqueGroq(
+        tema,
+        fuentesDeParte(fuentes, parte),
+        esquema,
+        apiKey,
       );
-    }
-
-    const esquemaParte1 = `{
-      "TITULO": [{"texto": "Título académico completo y formal", "fuente_url": "URL principal"}],
-      "RESUMEN": [
-        {"texto": "Párrafo 1 (Contexto general, relevancia científica y objetivo de la revisión, ~130 palabras)", "fuente_url": "URL"},
-        {"texto": "Párrafo 2 (Enfoque metodológico de la revisión, síntesis de hallazgos y aportes, ~130 palabras)", "fuente_url": "URL"}
-      ],
-      "INTRODUCCION": [
-        {"texto": "Párrafo 1 (Antecedentes históricos y evolución conceptual del campo, ~140 palabras)", "fuente_url": "URL"},
-        {"texto": "Párrafo 2 (Estado actual, convergencia tecnológica y relevancia multidisciplinaria, ~140 palabras)", "fuente_url": "URL"},
-        {"texto": "Párrafo 3 (Brechas identificadas en la literatura y estructura del artículo, ~140 palabras)", "fuente_url": "URL"}
-      ],
-      "ESTADO_DEL_ARTE": [
-        {"texto": "Párrafo 1 (Primera corriente o enfoque predominante en la literatura revisada, ~140 palabras)", "fuente_url": "URL"},
-        {"texto": "Párrafo 2 (Segunda corriente o avances metodológicos complementarios, ~140 palabras)", "fuente_url": "URL"},
-        {"texto": "Párrafo 3 (Comparativa crítica y síntesis entre los distintos autores y estudios, ~140 palabras)", "fuente_url": "URL"}
-      ]
-    }`;
-
-    const esquemaParte2 = `{
-      "MARCO_TEORICO_Y_TECNOLOGIAS": [
-        {"texto": "Párrafo 1 (Fundamentos teóricos, modelos o arquitecturas centrales, ~140 palabras)", "fuente_url": "URL"},
-        {"texto": "Párrafo 2 (Infraestructura tecnológica, instrumentos, sensores o conjuntos de datos, ~140 palabras)", "fuente_url": "URL"},
-        {"texto": "Párrafo 3 (Procesamiento, integración sistémica y validación técnica, ~140 palabras)", "fuente_url": "URL"}
-      ],
-      "ANALISIS_Y_APLICACIONES": [
-        {"texto": "Párrafo 1 (Implementaciones prácticas y casos de uso documentados en las fuentes, ~140 palabras)", "fuente_url": "URL"},
-        {"texto": "Párrafo 2 (Impacto operativo, social o industrial reportado en la literatura, ~140 palabras)", "fuente_url": "URL"},
-        {"texto": "Párrafo 3 (Evaluación crítica del desempeño y factores condicionantes en entornos reales, ~140 palabras)", "fuente_url": "URL"}
-      ],
-      "LIMITACIONES_Y_DESAFIOS": [
-        {"texto": "Párrafo 1 (Barreras técnicas, metodológicas o de escalabilidad identificadas, ~130 palabras)", "fuente_url": "URL"},
-        {"texto": "Párrafo 2 (Desafíos éticos, regulatorios, económicos o de adopción humana, ~130 palabras)", "fuente_url": "URL"}
-      ],
-      "CONCLUSIONES": [
-        {"texto": "Párrafo 1 (Síntesis integral de los hallazgos y respuesta al objetivo del estudio, ~130 palabras)", "fuente_url": "URL"},
-        {"texto": "Párrafo 2 (Recomendaciones y líneas futuras de investigación científica, ~130 palabras)", "fuente_url": "URL"}
-      ]
-    }`;
-
-    const [parte1, parte2] = await Promise.all([
-      llamarBloqueGroq(tema_limpio, contextoTexto, esquemaParte1, apiKey),
-      llamarBloqueGroq(tema_limpio, contextoTexto, esquemaParte2, apiKey),
-    ]);
-
-    const articuloCompleto = { ...parte1, ...parte2 };
-    const filas = [];
-    let parrafoId = 0;
-    const urlFallback = fuentesUnicas[0].url;
-
-    for (const [seccion, itemsRaw] of Object.entries(articuloCompleto)) {
-      const items = Array.isArray(itemsRaw) ? itemsRaw : [itemsRaw];
-      for (const item of items) {
-        parrafoId += 1;
-        filas.push({
-          parrafo_id: parrafoId,
+      const filas = Object.entries(json).flatMap(([seccion, items]) =>
+        (Array.isArray(items) ? items : [items]).map((item) => ({
           seccion,
           texto: item?.texto || "",
-          fuente_url: item?.fuente_url || urlFallback,
+          fuente_url: item?.fuente_url || fuentes[0].url,
           aprobado: false,
           estado_revision: "Pendiente de revisión",
-        });
-      }
+        })),
+      );
+      return NextResponse.json({
+        filas,
+        esperar,
+      });
+    }
+
+    const prompt =
+      typeof cuerpo?.prompt === "string"
+        ? cuerpo.prompt.trim().slice(0, 2000)
+        : "";
+    if (!prompt) return error("Debes ingresar un tema de investigación.", 400);
+
+    const { tema_limpio, keywords_en } = await interpretarPromptUsuario(
+      prompt,
+      apiKey,
+    );
+    const fuentes = await recopilarFuentesVariadas(keywords_en);
+    if (fuentes.length === 0) {
+      return error(
+        "No se encontraron fuentes académicas suficientes para este tema. Intenta reformular la consulta.",
+        404,
+      );
     }
 
     return NextResponse.json({
       tema_limpio,
       keywords_en,
-      total_fuentes: fuentesUnicas.length,
-      fuentes: fuentesUnicas,
-      filas,
+      total_fuentes: fuentes.length,
+      fuentes,
+      partes: ESQUEMAS.length,
     });
-  } catch (error: unknown) {
-    const mensaje = error instanceof Error ? error.message : "Error interno al generar el artículo";
-    return NextResponse.json({ error: mensaje }, { status: 500 });
+  } catch (fallo) {
+    if (fallo instanceof ErrorGroq) {
+      return error(fallo.message, fallo.status, fallo.esperar);
+    }
+    console.error("Error al generar el artículo", fallo);
+    return error("Error interno al generar el artículo.", 500);
   }
 }
